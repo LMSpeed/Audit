@@ -108,7 +108,7 @@ export async function probeQuality(input: AuditInput, fetch: FetchCompletion) {
   }
   const acquired = trials.filter((trial) => trial.correct !== null).length;
   const passed = trials.filter((trial) => trial.correct === true).length;
-  const complete = acquired === QUALITY_TASKS.length;
+  const sufficient = acquired >= 6;
   return result(
     'quality_canary',
     started,
@@ -138,7 +138,7 @@ export async function probeQuality(input: AuditInput, fetch: FetchCompletion) {
         ]
       : [],
     'completed',
-    !complete
+    !sufficient
   );
 }
 export async function probeQualityComparison(

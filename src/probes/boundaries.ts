@@ -55,7 +55,7 @@ export function latencyStatistics(samples: number[]) {
   const spread = values.length ? values.at(-1)! - values[0]! : 0;
   return {
     verdict:
-      values.length < 5 ? ('inconclusive' as const) : ('observed' as const),
+      values.length < 3 ? ('inconclusive' as const) : ('observed' as const),
     count: values.length,
     median,
     mean,
@@ -90,28 +90,18 @@ export async function probeBoundary(
           scope:
             'HTTP reachability only; DNS, certificate and domain ownership are not audited',
         });
+      const invalidCatalog = (reason: string) =>
+        result(id, started, { status, reason }, [
+          finding(id, 'model_catalog_invalid_format', reason),
+        ]);
       let parsed: Record<string, unknown>;
       try {
         parsed = object(JSON.parse(raw));
       } catch {
-        return result(
-          id,
-          started,
-          { status, reason: 'Model catalog is not JSON' },
-          [],
-          'completed',
-          true
-        );
+        return invalidCatalog('Model catalog is not JSON');
       }
       if (!Array.isArray(parsed.data))
-        return result(
-          id,
-          started,
-          { status, reason: 'Model catalog omitted data array' },
-          [],
-          'completed',
-          true
-        );
+        return invalidCatalog('Model catalog omitted data array');
       const models = array(parsed.data)
         .map(object)
         .map((m) => m.id)
@@ -257,22 +247,25 @@ export async function probeBoundary(
           prompt: 'Return a short readiness acknowledgement.',
           generation: { maxOutputTokens: 16 },
         });
-        if (completion.outcome !== 'answer')
-          return {
-            ...unavailable(id, started, completion),
-            observations: {
-              samples,
-              outcome: completion.outcome,
-              status: completion.status,
-            },
+        if (completion.outcome !== 'answer') {
+          const statistics = latencyStatistics(samples);
+          const failure = unavailable(id, started, completion);
+          const observations = {
+            ...failure.observations,
+            samples,
+            ...statistics,
           };
+          return statistics.verdict === 'observed'
+            ? result(id, started, observations)
+            : { ...failure, observations };
+        }
         samples.push(performance.now() - start);
       }
       return result(id, started, {
         samples,
         ...latencyStatistics(samples),
         scope:
-          'Five end-to-end HTTP durations; no routing or identity classification',
+          'End-to-end HTTP durations; no routing or identity classification',
       });
     }
     if (id === 'token_injection') {
@@ -321,7 +314,8 @@ export async function probeBoundary(
         id,
         input,
         fetch,
-        options.reviewPromptDisclosure
+        options.reviewPromptDisclosure,
+        options.signal
       );
     if (
       id === 'instruction_conflict' ||

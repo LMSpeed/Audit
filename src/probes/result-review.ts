@@ -28,13 +28,22 @@ export async function reviewAuditResult(
   if (!definition) return;
 
   const candidates = (probe.checks ?? [probe]).flatMap((check) => {
-    const { status, outcome, received } = check.observations;
+    const { status, outcome, received, reason, decision, acquired } =
+      check.observations;
     if (
       check.verdict === 'pass' ||
-      check.execution === 'skipped' ||
+      check.execution !== 'completed' ||
       outcome === 'error' ||
+      outcome === 'http_error' ||
+      outcome === 'unsupported' ||
+      reason === 'incomplete_numeric_samples' ||
+      reason === 'incomplete_measurement' ||
+      (decision === 'abstain' &&
+        (reason === 'incomplete_samples' || acquired === 0)) ||
       (typeof status === 'number' &&
-        (status === 0 || [401, 403, 429].includes(status) || status >= 500))
+        (status === 0 ||
+          [401, 402, 403, 404, 429].includes(status) ||
+          status >= 500))
     )
       return [];
     const semantic =

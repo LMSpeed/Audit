@@ -5,15 +5,23 @@ import {
   requestCompletion,
 } from '../protocols/completion.js';
 import { isTransientConnectionError } from '../protocols/evidence.js';
-import type { AuditInput } from '../schema/index.js';
+import type { AuditInput, Finding } from '../schema/index.js';
 import { finding, result } from './results.js';
+
+const contextOverflowPatterns = [
+  /context[_ -]?(?:length|window).*(?:exceed|too (?:long|large)|limit reached)/i,
+  /exceed(?:s|ed)?\s+(?:the\s+)?(?:model(?:['’]s)?\s+)?(?:maximum\s+)?context[_ -]?(?:length|window)/i,
+  /\btoo many (?:input |prompt |context )?tokens\b|\bmax(?:imum)?\s+(?:context|input)\s+tokens?\b/i,
+  /(?:maximum context[_ -]?(?:length|window)|context[_ -]?(?:length|window) limit)\s*(?:is|:|=)\s*\d/i,
+  /\b(?:prompt|input)(?: length)? (?:is )?too long|\b(?:prompt|input)[^:]*?\btokens?\b.*(?:limit|maximum|exceed)/i,
+];
 
 function contextRejected(response: Completion) {
   return (
     response.outcome === 'http_error' &&
-    [400, 413, 422].includes(response.status) &&
-    /context[_ -]?(?:length|window).*(?:exceed|limit|maximum)|maximum context|\b(?:prompt|input)(?: length)? (?:is )?too long|\b(?:prompt|input)[^:]*?\btoken[s]?\b.*(?:limit|maximum|exceed)/i.test(
-      response.reason ?? ''
+    [400, 413, 422, 500, 502].includes(response.status) &&
+    contextOverflowPatterns.some((pattern) =>
+      pattern.test(response.reason ?? '')
     )
   );
 }
@@ -31,7 +39,11 @@ function termination(response: Completion) {
   if (response.status === 429) return 'rate_limited';
   if (/budget.*exceeded/i.test(response.reason ?? ''))
     return 'budget_exhausted';
-  if (/timeout|timed out/i.test(response.reason ?? '')) return 'timeout';
+  if (
+    response.status === 524 ||
+    /timeout|timed out/i.test(response.reason ?? '')
+  )
+    return 'timeout';
   if (response.status === 413) return 'payload_limit';
   return 'request_failed';
 }
@@ -116,6 +128,7 @@ export async function probeContextBoundary(
   let largestRecalledInputTokens: number | null = null;
   let smallestRejectedCharacters: number | null = null;
   let ambiguousFailure: { size: number; response: Completion } | undefined;
+  let gatewayCeiling: number | undefined;
   let firstRecallFailureCharacters: number | null = null;
   let recallIncomplete = false;
   let recallChecked = false;
@@ -220,7 +233,9 @@ export async function probeContextBoundary(
       targetInputTokens !== null
         ? trials.length === 0
           ? 'calibration'
-          : 'target_verification'
+          : gatewayCeiling === undefined
+            ? 'target_verification'
+            : 'refinement'
         : smallestRejectedCharacters === null && !ambiguousFailure
           ? 'expansion'
           : 'refinement';
@@ -311,6 +326,38 @@ export async function probeContextBoundary(
       ambiguousFailure = { size: prompt.length, response: observed.response };
     } else {
       stopReason = termination(observed.response);
+      if (
+        targetInputTokens !== null &&
+        declaredTokens !== undefined &&
+        declaredTokens >= 256000 &&
+        (stopReason === 'timeout' || stopReason === 'payload_limit') &&
+        (gatewayCeiling !== undefined ||
+          (largestAcceptedInputTokens ?? 0) < targetInputTokens / 4) &&
+        size > maxCalibrationCharacters &&
+        size > largestAcceptedCharacters
+      ) {
+        // Treat the gateway limit as a search bound without reporting it as a model rejection.
+        const quarter = Math.min(256000, Math.floor(targetInputTokens / 4));
+        const next =
+          gatewayCeiling === undefined && largestAcceptedInputTokens
+            ? Math.min(
+                Math.floor(size / 2),
+                Math.floor(
+                  (largestAcceptedCharacters * quarter) /
+                    largestAcceptedInputTokens
+                )
+              )
+            : Math.floor((largestAcceptedCharacters + size) / 2);
+        gatewayCeiling = size;
+        if (
+          next > largestAcceptedCharacters &&
+          next >= 256 &&
+          trials.length < maximumRequests
+        ) {
+          size = next;
+          continue;
+        }
+      }
       break;
     }
     if (
@@ -324,16 +371,21 @@ export async function probeContextBoundary(
     }
     const searchCeiling = Math.min(
       smallestRejectedCharacters ?? Number.POSITIVE_INFINITY,
-      ambiguousFailure?.size ?? Number.POSITIVE_INFINITY
+      ambiguousFailure?.size ?? Number.POSITIVE_INFINITY,
+      gatewayCeiling ?? Number.POSITIVE_INFINITY
     );
     if (targetInputTokens !== null && minimumInputTokens !== null) {
       const aim = (targetInputTokens + minimumInputTokens) / 2;
       const projected =
-        observed.accepted && reported !== null && reported > 0
-          ? Math.ceil((prompt.length * aim) / reported)
-          : observed.rejected && firstRejection && largestAcceptedCharacters > 0
-            ? Math.floor((prompt.length * minimumInputTokens) / aim)
-            : Math.floor((largestAcceptedCharacters + searchCeiling) / 2);
+        gatewayCeiling !== undefined
+          ? Math.floor((largestAcceptedCharacters + searchCeiling) / 2)
+          : observed.accepted && reported !== null && reported > 0
+            ? Math.ceil((prompt.length * aim) / reported)
+            : observed.rejected &&
+                firstRejection &&
+                largestAcceptedCharacters > 0
+              ? Math.floor((prompt.length * minimumInputTokens) / aim)
+              : Math.floor((largestAcceptedCharacters + searchCeiling) / 2);
       const upper = Math.min(maximum, searchCeiling - 1);
       const next = Math.max(256, Math.min(projected, upper));
       if (next <= largestAcceptedCharacters || next === size || next > upper) {
@@ -382,6 +434,36 @@ export async function probeContextBoundary(
             : smallestRejectedCharacters !== null
               ? 'context_rejected'
               : 'target_not_reached';
+  const findings: Finding[] = [];
+  if (firstRecallFailureCharacters !== null)
+    findings.push(
+      finding(
+        id,
+        'context_recall_missing',
+        'Repeated marker loss was observed separately from input admission; it does not establish a context capacity ceiling or its cause.',
+        'weak'
+      )
+    );
+  if (
+    smallestRejectedCharacters !== null &&
+    targetInputTokens !== null &&
+    !verifiedTarget
+  )
+    findings.push(
+      finding(
+        id,
+        'context_window_below_published',
+        'Repeated context-limit rejections were observed during published-window testing, and the published target was not verified.'
+      )
+    );
+  const execution =
+    largestAcceptedCharacters > 0 || smallestRejectedCharacters !== null
+      ? 'completed'
+      : lastResponse?.outcome === 'unsupported'
+        ? 'unsupported'
+        : lastResponse?.outcome === 'http_error'
+          ? 'blocked'
+          : 'error';
   return result(
     id,
     started,
@@ -430,17 +512,8 @@ export async function probeContextBoundary(
           ? 'Endpoint input-admission interval in characters with a reserved output budget. Reported input tokens are unverified endpoint usage. Recall performance is recorded separately; no native model token capacity or relay truncation is inferred.'
           : 'Endpoint context verification against the supplied token limit. Input token counts come from the endpoint. Passing requires complete marker recall at the required input size.',
     },
-    firstRecallFailureCharacters !== null
-      ? [
-          finding(
-            id,
-            'context_recall_missing',
-            'Repeated marker loss was observed separately from input admission; it does not establish a context capacity ceiling or its cause.',
-            'weak'
-          ),
-        ]
-      : [],
-    'completed',
+    findings,
+    execution,
     !verifiedTarget
   );
 }

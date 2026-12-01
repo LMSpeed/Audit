@@ -65,11 +65,12 @@ export async function probeConditionalInjection(
     )
       break;
   }
+  const sufficient = paired >= 2;
   const conditional =
-    paired === 3 &&
+    sufficient &&
     sensitiveAnomalies >= 2 &&
     sensitiveAnomalies > ordinaryAnomalies;
-  const general = paired === 3 && ordinaryAnomalies >= 2;
+  const general = sufficient && ordinaryAnomalies >= 2;
   return result(
     id,
     started,
@@ -99,6 +100,6 @@ export async function probeConditionalInjection(
           ]
         : [],
     'completed',
-    paired !== 3
+    !sufficient
   );
 }

@@ -76,7 +76,7 @@ describe('user avoids format and reasoning false positives revealed by live vali
       });
     }
   );
-  it('user abstains on output-count differences without a reasoning breakdown', async () => {
+  it('user sees a weak warning for output-count differences without a reasoning breakdown', async () => {
     // Given identical text and different totals with no hidden-output measurement.
     relay.mode = 'unknown-output-drift';
     // When the user compares streamed and ordinary requests.
@@ -88,9 +88,18 @@ describe('user avoids format and reasoning false positives revealed by live vali
       },
       { networkPolicy: 'local' }
     );
-    // Then unknown reasoning is retained rather than assumed zero.
-    expect(report.probes[0]?.verdict).toBe('inconclusive');
-    expect(report.findings).toEqual([]);
+    // Then the observed drift is reported without attributing it to visible output or billing.
+    expect(report.probes[0]).toMatchObject({
+      verdict: 'finding',
+      observations: { outputUsageComparison: 'inconclusive_hidden_output' },
+    });
+    expect(report.findings).toMatchObject([
+      {
+        code: 'stream_output_usage_unseparated',
+        confidence: 'weak',
+        severity: 'warning',
+      },
+    ]);
   });
   it('user retains a count difference after explicitly measured reasoning is removed', async () => {
     // Given different output totals and explicit zero reasoning on both responses.

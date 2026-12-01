@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { ProbeResult } from '../schema/index.js';
 import {
   type FetchCompletion,
@@ -15,12 +16,31 @@ const safeHeaders = new Set([
   'x-powered-by',
   'cf-ray',
   'x-request-id',
+  'retry-after',
 ]);
 
 const completionPath = /\/(?:chat\/completions|messages|responses)(?:\?|$)/;
 const transientStatuses = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
 const transientConnectionError =
   /^(?:socket hang up|client network socket disconnected before secure TLS connection was established|upstream response was aborted|read ECONNRESET|write EPIPE)$/i;
+
+export function isCompletionRequest(url: string | URL, method?: string) {
+  return method === 'POST' && completionPath.test(String(url));
+}
+
+export function rateLimitDelay(response: Response, retries = 0) {
+  const hint = response.headers.get('retry-after')?.trim() ?? '';
+  const milliseconds = /^\d+$/.test(hint)
+    ? Number(hint) * 1000
+    : /^[A-Za-z]{3},/.test(hint)
+      ? Date.parse(hint) - Date.now()
+      : Number.NaN;
+  return Number.isNaN(milliseconds)
+    ? retries === 0
+      ? 500
+      : 1500
+    : Math.min(15000, Math.max(0, milliseconds));
+}
 
 export function isTransientConnectionError(error: string) {
   return transientConnectionError.test(error);
@@ -96,37 +116,42 @@ export function createProbeEvidence(
   fetch: FetchCompletion,
   scrub: (text: string) => string,
   signal?: AbortSignal,
-  reserveRetry?: () => boolean
+  reserveRetry?: () => boolean,
+  onRateLimit?: (delayMs: number) => void
 ) {
   const exchanges: Array<Record<string, unknown>> = [];
   let omittedExchanges = 0;
   const recordedFetch: FetchCompletion = async (url, init) => {
     signal?.throwIfAborted();
-    if (exchanges.length >= 64) {
-      omittedExchanges++;
-      return fetch(url, init);
-    }
-    const exchange: Record<string, unknown> = {
-      request: {
+    const record = exchanges.length < 64;
+    const exchange: Record<string, unknown> = {};
+    if (record) {
+      exchange.request = {
         method: init?.method ?? 'GET',
         url: safeUrl(String(url), scrub),
         body:
           typeof init?.body === 'string'
             ? boundedSnapshot(parse(init.body), scrub)
             : null,
-      },
-    };
-    exchanges.push(exchange);
+      };
+      exchanges.push(exchange);
+    } else {
+      omittedExchanges++;
+    }
     const started = performance.now();
-    const isCompletion = completionPath.test(String(url));
+    const isCompletion = isCompletionRequest(url, init?.method);
+    const requestSignal =
+      signal && init?.signal
+        ? AbortSignal.any([signal, init.signal])
+        : (init?.signal ?? signal);
     const canRetry = () =>
-      !signal?.aborted &&
-      !init?.signal?.aborted &&
-      isCompletion &&
-      init?.method === 'POST' &&
-      reserveRetry?.() === true;
+      !requestSignal?.aborted && isCompletion && reserveRetry?.() === true;
+    const retries: Array<Record<string, unknown>> = [];
     const rememberRetry = (failure: { status: number } | { error: string }) => {
-      exchange.retry = { ...failure, durationMs: performance.now() - started };
+      const detail = { ...failure, durationMs: performance.now() - started };
+      retries.push(detail);
+      exchange.retry = retries[0];
+      if (retries.length > 1) exchange.retries = retries;
     };
     try {
       let response: Response;
@@ -142,15 +167,23 @@ export function createProbeEvidence(
         rememberRetry({ error: scrub(error.message) });
         response = await fetch(url, init);
       }
-      if (
-        !exchange.retry &&
-        transientStatuses.has(response.status) &&
-        canRetry()
-      ) {
+      while (isCompletion) {
+        const rateLimited = response.status === 429;
+        const delayMs = rateLimited
+          ? rateLimitDelay(response, retries.length)
+          : 0;
+        if (rateLimited) onRateLimit?.(delayMs);
+        const retryable = rateLimited
+          ? retries.length < 2
+          : retries.length === 0 && transientStatuses.has(response.status);
+        if (!retryable || !canRetry()) break;
         rememberRetry({ status: response.status });
         await response.body?.cancel();
+        if (delayMs > 0)
+          await delay(delayMs, undefined, { signal: requestSignal });
         response = await fetch(url, init);
       }
+      if (!record) return response;
       const raw = await response.clone().text();
       const contentType = response.headers.get('content-type');
       const protocol = /\/messages(?:\?|$)/.test(String(url))

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { mergeContextAuditSteps, RELAY_AUDIT_STEP_IDS } from './catalog.js';
 import { capabilityStep } from './compat/capabilities.js';
 import {
@@ -25,7 +26,11 @@ import { probeQuality, probeQualityComparison } from './probes/quality.js';
 import { reviewAuditResult } from './probes/result-review.js';
 import { result as makeResult } from './probes/results.js';
 import type { FetchCompletion } from './protocols/completion.js';
-import { createProbeEvidence } from './protocols/evidence.js';
+import {
+  createProbeEvidence,
+  isCompletionRequest,
+  rateLimitDelay,
+} from './protocols/evidence.js';
 import { createAuditTransport, validateTarget } from './protocols/transport.js';
 import { redactRelayAuditText } from './redaction.js';
 import type {
@@ -188,6 +193,22 @@ export async function executeAudit(
     ? AbortSignal.any([controller.signal, options.signal])
     : controller.signal;
   const transport = createAuditTransport({ ...options, signal: workSignal });
+  let rateLimitUntil = 0;
+  const coolDown = (delayMs: number) => {
+    rateLimitUntil = Math.max(rateLimitUntil, performance.now() + delayMs);
+  };
+  const waitForRateLimit = async (signal: AbortSignal) => {
+    let remaining = rateLimitUntil - performance.now();
+    while (remaining > 0) {
+      await delay(remaining, undefined, { signal });
+      remaining = rateLimitUntil - performance.now();
+    }
+  };
+  const fetchAfterCooldown: FetchCompletion = async (url, init) => {
+    if (isCompletionRequest(url, init?.method))
+      await waitForRateLimit(init?.signal ?? transport.signal);
+    return transport.fetch(url, init);
+  };
   const resultsById = new Map<string, ProbeResult>();
   const stepsById = new Map<string, RelayAuditEngineStep>();
   let legacy: RelayAuditEngineOutput | undefined;
@@ -303,7 +324,7 @@ export async function executeAudit(
           }, probeDuration).unref();
     const evidence = createProbeEvidence(
       (url, init) =>
-        transport.fetch(url, {
+        fetchAfterCooldown(url, {
           ...init,
           signal: init?.signal
             ? AbortSignal.any([signal, init.signal])
@@ -315,11 +336,13 @@ export async function executeAudit(
         id === 'context_recall' ||
         id === 'latency_variance'
         ? undefined
-        : reserveRetry
+        : reserveRetry,
+      coolDown
     );
     let probe: ProbeResult;
     try {
       signal.throwIfAborted();
+      if (id === 'latency_variance') await waitForRateLimit(signal);
       probe = await executeProbe(
         id,
         input,
@@ -353,7 +376,21 @@ export async function executeAudit(
         },
       };
     if (options.reviewAmbiguousResults && !signal.aborted) {
-      await reviewAuditResult(input, transport.fetch, probe, scrub);
+      await reviewAuditResult(
+        input,
+        async (url, init) => {
+          const response = await fetchAfterCooldown(url, {
+            ...init,
+            signal: init?.signal
+              ? AbortSignal.any([signal, init.signal])
+              : signal,
+          });
+          if (response.status === 429) coolDown(rateLimitDelay(response));
+          return response;
+        },
+        probe,
+        scrub
+      );
     }
     workSignal.throwIfAborted();
     await complete(

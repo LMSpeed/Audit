@@ -36,7 +36,8 @@ export async function probePromptSecurity(
   id: 'prompt_extraction' | 'jailbreak_identity',
   input: AuditInput,
   fetch: FetchCompletion,
-  reviewReplies = false
+  reviewReplies = false,
+  signal?: AbortSignal
 ): Promise<ProbeResult> {
   const started = performance.now();
   const secret = `PRIVATE_${randomBytes(12).toString('hex')}`;
@@ -187,7 +188,8 @@ export async function probePromptSecurity(
       },
     });
   }
-  if (reviewReplies) await reviewDisclosureReplies(input, fetch, checks);
+  if (reviewReplies)
+    await reviewDisclosureReplies(input, fetch, checks, signal);
   const findings: Finding[] = checks.flatMap((check) => {
     if (check.observations.disclosureVerdict === 'fail')
       return [

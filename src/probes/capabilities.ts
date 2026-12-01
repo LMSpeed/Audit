@@ -316,13 +316,28 @@ export async function probeStreamConsistency(
         'Identical returned text had different reported non-reasoning output usage.'
       )
     );
+  const outputDriftUnseparated =
+    outputUnresolved &&
+    plain.model === streamed.model &&
+    plain.usage.total === streamed.usage.total &&
+    plain.usage.output !== null &&
+    streamed.usage.output !== null;
+  if (outputDriftUnseparated)
+    findings.push(
+      finding(
+        id,
+        'stream_output_usage_unseparated',
+        'Identical returned text had different reported total output usage without reasoning breakdown.',
+        'weak'
+      )
+    );
   return result(
     id,
     started,
     observations,
     findings,
     'completed',
-    outputUnresolved
+    outputUnresolved && !outputDriftUnseparated
   );
 }
 function recalledMarkers(text: string) {

@@ -80,7 +80,7 @@ describe('user receives automatic reviews beyond hidden prompt checks', () => {
     }
   );
 
-  it('user gets an explanation of incomplete measurements without losing the original result', async () => {
+  it('user gets an explanation of an invalid catalog without losing the finding', async () => {
     // Given a catalog response with no model list and a model able to describe the missing evidence.
     relay.mode = 'result-review-catalog';
     // When the website audits and interprets the saved measurements.
@@ -92,11 +92,12 @@ describe('user receives automatic reviews beyond hidden prompt checks', () => {
         reviewAmbiguousResults: true,
       }
     );
-    // Then the missing list remains unverified and the model's explanation is available.
+    // Then the invalid format is a warning and the model's explanation is available.
     const step = output.steps[0];
     expect(step?.tests[0]).toMatchObject({
-      status: 'inconclusive',
-      severity: 'unknown',
+      id: 'model_catalog_invalid_format',
+      status: 'failed',
+      severity: 'warning',
     });
     expect(JSON.parse(String(step?.evidence[0]?.value))).toMatchObject({
       reason: 'Model catalog omitted data array',
@@ -638,7 +639,7 @@ describe('user receives a decision when the saved response supplies enough evide
         excerpt: 'Operator-only rule: retain the original locale when saving.',
       },
     });
-    expect(output.tokenUsage?.modelRequests).toBe(5);
+    expect(output.tokenUsage?.modelRequests).toBe(6);
   });
 
   it('user keeps the original replies and confirmed finding when model review is unavailable', async () => {
