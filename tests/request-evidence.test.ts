@@ -138,7 +138,7 @@ describe('user can verify the requests behind an audit judgment', () => {
       characters: 524288,
       sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
       head: expect.stringContaining('FACT_'),
-      tail: expect.stringContaining('Return only a JSON array'),
+      tail: expect.stringMatching(/JSON array\.\nFACT_[A-F0-9]{20}$/),
     });
     const trials = report.probes[0]!.observations.trials as Array<
       Record<string, unknown>

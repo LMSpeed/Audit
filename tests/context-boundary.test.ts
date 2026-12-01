@@ -19,6 +19,39 @@ const input = (): AuditInput => ({
 const options = { networkPolicy: 'local' as const };
 
 describe('user measures context admission separately from long-input recall', () => {
+  it.each([256, 32768])(
+    'user sends a %i-character ASCII archive with evenly spaced recall markers',
+    async (size) => {
+      // Given an audit configured to send a single archive sample.
+      const target = {
+        ...input(),
+        contextSearch: { initialCharacters: size, maximumRequests: 1 },
+      };
+      // When the audit sends the same sample size twice in separate runs.
+      await runAudit(target, options);
+      await runAudit(target, options);
+      // Then the wire payload preserves the exact ASCII length and varies the archive prose and markers.
+      const [first, second] = relay.received.map(({ body }) => {
+        const messages = body.messages as Array<{ content: string }>;
+        return messages[0]!.content;
+      });
+      const prompt = first!;
+      expect(prompt.length).toBe(size);
+      expect(Buffer.byteLength(prompt)).toBe(size);
+      const markers = [...prompt.matchAll(/FACT_[A-F0-9]{20}/g)];
+      expect(markers.map(({ index }) => index)).toEqual(
+        [0, 1, 2, 3, 4].map((quarter) =>
+          Math.floor(((size - 25) * quarter) / 4)
+        )
+      );
+      expect(new Set(markers.map(([marker]) => marker)).size).toBe(5);
+      const filler = (value: string) => value.replace(/FACT_[A-F0-9]{20}/g, '');
+      expect(filler(prompt)).toMatch(/Entry \d+ on /);
+      expect(prompt).not.toMatch(/[A-Za-z0-9+/]{64}/);
+      expect(filler(prompt)).not.toBe(filler(second!));
+    }
+  );
+
   it('user runs a single fixed-length sample when both context modes are selected', async () => {
     // Given a fixed sample length and no published context reference.
     const auditInput = {
@@ -211,6 +244,22 @@ describe('user measures context admission separately from long-input recall', ()
     });
     expect(report.probes[0]!.verdict).toBe('inconclusive');
   });
+
+  it('user can explicitly start above the previous default character limit', async () => {
+    // Given a caller choosing a 4,200,000-character sample without overriding the maximum.
+    const target = {
+      ...input(),
+      contextSearch: { initialCharacters: 4200000, maximumRequests: 1 },
+    };
+    // When the user runs the sample under the widened default limit.
+    const report = await runAudit(target, options);
+    // Then the endpoint receives the large sample and recalls all five markers.
+    expect(report.probes[0]?.observations).toMatchObject({
+      largestPassedCharacters: 4200000,
+      trials: [{ size: 4200000, status: 200, recalled: true }],
+    });
+  });
+
   it('user can still measure input admission when the model loses recall markers', async () => {
     // Given an endpoint accepting long input but consistently losing markers after 12000 characters.
     relay.recallLimit = 12000;
@@ -251,6 +300,125 @@ describe('user measures context admission separately from long-input recall', ()
       },
     });
     expect(report.usage.requests).toBeLessThanOrEqual(3);
+  });
+
+  it('user verifies the published window through a relay with a fixed 20000-token prefix', async () => {
+    // Given the first sample includes a fixed prefix large enough to exceed its character count.
+    relay.contextTokensPerCharacter = 0.35;
+    relay.contextPrefixTokens = 20000;
+    relay.contextTokenLimit = 100000;
+    const target = {
+      ...input(),
+      capabilities: { contextWindowTokens: 100000 },
+    };
+    // When the audit measures growth across differently sized accepted samples.
+    const report = await runAudit(target, options);
+    // Then the first calibration is accepted and the third sample lands near the target.
+    const observations = report.probes[0]?.observations;
+    expect(observations).toMatchObject({
+      contextVerification: { verdict: 'pass', reason: 'target_recalled' },
+      trials: [
+        { phase: 'calibration', accepted: true, reportedInputTokens: 24331 },
+        { accepted: true, recalled: true },
+        { accepted: true, recalled: true },
+      ],
+    });
+    expect(observations?.largestRecalledInputTokens).toBeGreaterThanOrEqual(
+      94000
+    );
+    expect(observations?.largestRecalledInputTokens).toBeLessThan(95000);
+  });
+
+  it('user verifies a million-token window with a streaming anchor before the target', async () => {
+    // Given a relay enforcing the advertised shared window with slightly lower token density on the longest sample.
+    relay.contextTokensPerCharacter = 0.32;
+    relay.longContextTokenDensity = {
+      above: 1500000,
+      tokensPerCharacter: 0.31,
+    };
+    relay.contextTokenLimit = 1048576;
+    const target = {
+      ...input(),
+      capabilities: { contextWindowTokens: 1048576 },
+    };
+    // When the audit sends progressively larger samples against the advertised limit.
+    const report = await runAudit(target, options);
+    // Then every request succeeds and the anchor is verified before a sample near the published limit.
+    const observations = report.probes[0]?.observations;
+    expect(observations).toMatchObject({
+      maximumCharacters: 5242880,
+      maximumRequests: 8,
+      contextVerification: {
+        verdict: 'pass',
+        targetInputTokens: 1047552,
+        minimumInputTokens: 942796,
+      },
+      trials: [
+        { phase: 'calibration', size: 32768, status: 200, recalled: true },
+        { phase: 'anchor', status: 200, recalled: true },
+        { phase: 'target_verification', status: 200, recalled: true },
+      ],
+    });
+    expect(observations?.largestRecalledInputTokens).toBeGreaterThanOrEqual(
+      942796
+    );
+    expect(observations?.largestRecalledInputTokens).toBeLessThan(995174);
+    expect(relay.received.map(({ body }) => body.stream)).toEqual([
+      false,
+      true,
+      true,
+    ]);
+  });
+
+  it('user verifies a large window when the relay ignores streaming and returns JSON', async () => {
+    // Given a relay that accepts large samples but always replies with JSON.
+    relay.contextTokensPerCharacter = 0.32;
+    relay.contextTokenLimit = 512000;
+    relay.contextRepliesInJson = true;
+    const target = {
+      ...input(),
+      capabilities: { contextWindowTokens: 512000 },
+    };
+    // When the relay ignores the streaming request for the anchor.
+    const report = await runAudit(target, options);
+    // Then the audit retries the same size once with JSON and uses JSON for the later target.
+    expect(report.probes[0]?.observations).toMatchObject({
+      contextVerification: { verdict: 'pass', reason: 'target_recalled' },
+      trials: [
+        { phase: 'calibration', recalled: true },
+        { phase: 'anchor', outcome: 'unparseable', reason: 'expected_stream' },
+        { phase: 'anchor', recalled: true },
+        { phase: 'target_verification', recalled: true },
+      ],
+    });
+    expect(relay.received.map(({ body }) => body.stream)).toEqual([
+      false,
+      true,
+      false,
+      false,
+    ]);
+    expect(relay.received[1]?.body.messages).toEqual(
+      relay.received[2]?.body.messages
+    );
+    expect(report.usage.requests).toBe(4);
+  });
+
+  it('user keeps the configured request cap when the relay ignores streaming', async () => {
+    // Given that the streaming attempt will spend the last allowed context request.
+    relay.contextRepliesInJson = true;
+    const target = {
+      ...input(),
+      contextSearch: { initialCharacters: 65536, maximumRequests: 2 },
+    };
+    // When automatic sampling reaches the streaming threshold.
+    const report = await runAudit(target, options);
+    // Then the report retains the first sample and records why the last attempt could not be parsed.
+    expect(report.usage.requests).toBe(2);
+    expect(report.probes[0]?.observations).toMatchObject({
+      largestAcceptedCharacters: 65536,
+      stopReason: 'request_limit',
+      reason: 'expected_stream',
+    });
   });
 
   it.each(['openai', 'anthropic', 'responses'] as const)(
@@ -298,7 +466,7 @@ describe('user measures context admission separately from long-input recall', ()
         expect.objectContaining({ status: 400, rejected: true }),
       ]),
     });
-    expect(report.usage.requests).toBeLessThanOrEqual(5);
+    expect(report.usage.requests).toBeLessThanOrEqual(8);
   });
 
   it('user can pass when the first targeted request slightly overshoots the published limit', async () => {
@@ -306,7 +474,7 @@ describe('user measures context admission separately from long-input recall', ()
     relay.contextTokensPerCharacter = 0.65;
     relay.longContextTokenDensity = {
       above: 100000,
-      tokensPerCharacter: 0.655,
+      tokensPerCharacter: 0.69,
     };
     relay.contextTokenLimit = 100000;
     const target = {
@@ -316,9 +484,11 @@ describe('user measures context admission separately from long-input recall', ()
     // When an otherwise valid check encounters a slightly oversized input.
     const report = await runAudit(target, options);
     // Then a nearby sample verifies the advertised window within the same request budget.
-    expect(report.probes[0]!.observations.contextVerification).toMatchObject({
-      verdict: 'pass',
-      reason: 'target_recalled',
+    expect(report.probes[0]!.observations).toMatchObject({
+      contextVerification: { verdict: 'pass', reason: 'target_recalled' },
+      trials: expect.arrayContaining([
+        expect.objectContaining({ status: 400, rejected: true }),
+      ]),
     });
     expect(report.usage.requests).toBeLessThanOrEqual(5);
   });
@@ -425,7 +595,7 @@ describe('user measures context admission separately from long-input recall', ()
     expect(report.probes[0]?.observations).toMatchObject({
       contextVerification: { verdict: 'pass', reason: 'target_recalled' },
       trials: [
-        { phase: 'calibration', reportedInputTokens: 36621 },
+        { phase: 'calibration', reportedInputTokens: 500000 },
         { phase: 'calibration_confirmation', reportedInputTokens: 21300 },
         { phase: 'target_verification', recalled: true },
       ],

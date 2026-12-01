@@ -74,7 +74,7 @@ export function createAuditTransport(options: AuditOptions) {
   const usage = { requests: 0, inputTokensEstimated: 0 };
   const tokens = createTokenUsageCounter();
   const maxRequests = options.limits?.maxRequests ?? 200;
-  const maxInputTokens = options.limits?.maxInputTokens ?? 2_000_000;
+  const maxInputTokens = options.limits?.maxInputTokens ?? 4_000_000;
   const maxResponseBytes = options.limits?.maxResponseBytes ?? 4_000_000;
   const maxDuration = options.limits?.maxDurationMs ?? 600_000;
   const maxRequestDuration = options.limits?.maxRequestDurationMs;

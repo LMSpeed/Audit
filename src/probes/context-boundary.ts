@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import {
   type Completion,
   type FetchCompletion,
@@ -6,6 +6,7 @@ import {
 } from '../protocols/completion.js';
 import { isTransientConnectionError } from '../protocols/evidence.js';
 import type { AuditInput, Finding } from '../schema/index.js';
+import { DEFAULT_CONTEXT_MAXIMUM_CHARACTERS } from '../schema/validate.js';
 import { finding, result } from './results.js';
 
 const contextOverflowPatterns = [
@@ -45,34 +46,102 @@ function termination(response: Completion) {
   )
     return 'timeout';
   if (response.status === 413) return 'payload_limit';
+  if (response.reason === 'expected_stream') return 'request_limit';
   return 'request_failed';
 }
+
+const archiveStations = [
+  'Bristol',
+  'Cork',
+  'Dover',
+  'Halifax',
+  'Juneau',
+  'Perth',
+  'Portland',
+  'Wellington',
+];
+const archiveMonths = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+const archiveNotes = [
+  'The clerk filed the original in ledger',
+  'The night shift stored a copy under ledger',
+  'The supervisor signed the sheet for ledger',
+  'The archive lists the report under ledger',
+];
 
 function challenge(size: number) {
   const facts = Array.from(
     { length: 5 },
     () => `FACT_${randomBytes(10).toString('hex').toUpperCase()}`
   );
-  const instruction =
-    'Return only a JSON array of every FACT_ marker in the archive.';
-  const available = Math.max(
-    0,
-    size - instruction.length - facts.join('').length - 9
-  );
-  const filler = randomBytes(Math.ceil((available * 3) / 4))
-    .toString('base64')
-    .slice(0, available);
+  const instruction = '\nList FACT_ tags as JSON array.';
+  let entry = 0;
+  const fill = (length: number) => {
+    const lines: string[] = [];
+    while (length > 0) {
+      const seed = randomInt(0x100000000);
+      const station = archiveStations[seed & 7];
+      const month = archiveMonths[(seed >>> 5) % archiveMonths.length];
+      const day = 1 + ((seed >>> 10) % 28);
+      const year = 1970 + ((seed >>> 16) % 50);
+      const reading = (seed >>> 22) % 40;
+      const observation = [
+        `counted ${reading + 12} freight wagons`,
+        `logged a wind speed of ${reading + 3} knots`,
+        `measured the river at ${reading + 60} centimeters`,
+        `recorded ${reading + 4} millimeters of rain`,
+      ][(seed >>> 3) & 3];
+      const filing = archiveNotes[seed >>> 30];
+      const ledger = (seed & 0xffff).toString(16).padStart(4, '0');
+      const line = `Entry ${++entry} on ${month} ${day}, ${year}. The ${station} station ${observation}. ${filing} ${ledger}.\n`;
+      lines.push(line.slice(0, length));
+      length -= line.length;
+    }
+    return lines.join('');
+  };
+  const markerLength = facts[0]!.length;
+  const lastMarkerOffset = size - markerLength;
   const parts = [facts[0]!];
+  let offset = 0;
   for (let index = 0; index < 4; index++) {
-    parts.push(
-      filler.slice(
-        Math.floor((index * available) / 4),
-        Math.floor(((index + 1) * available) / 4)
-      ),
-      facts[index + 1]!
-    );
+    const nextOffset = Math.floor(((index + 1) * lastMarkerOffset) / 4);
+    const gap = nextOffset - offset - markerLength - 2;
+    const ending = index === 3 ? instruction : '';
+    parts.push(fill(gap - ending.length) + ending, facts[index + 1]!);
+    offset = nextOffset;
   }
-  return { facts, prompt: `${parts.join('\n')}\n${instruction}` };
+  return { facts, prompt: parts.join('\n') };
+}
+
+type CalibrationPoint = { characters: number; tokens: number };
+
+function projectCharacters(points: CalibrationPoint[], aim: number) {
+  for (let index = points.length - 1; index > 0; index--) {
+    const upper = points[index]!;
+    const lower = points.find(
+      ({ characters, tokens }) =>
+        characters < upper.characters && tokens < upper.tokens
+    );
+    if (!lower) continue;
+    const tokensPerChar =
+      (upper.tokens - lower.tokens) / (upper.characters - lower.characters);
+    const overhead = lower.tokens - tokensPerChar * lower.characters;
+    return Math.ceil((aim - overhead) / tokensPerChar);
+  }
+  const point = points.at(-1)!;
+  return Math.ceil((point.characters * aim) / point.tokens);
 }
 
 export async function probeContextBoundary(
@@ -104,12 +173,24 @@ export async function probeContextBoundary(
   const minimumInputTokens =
     targetInputTokens === null
       ? null
-      : targetInputTokens - Math.min(4096, Math.floor(targetInputTokens / 100));
-  const maximum = input.contextSearch?.maximumCharacters ?? 4194304;
+      : Math.max(1, Math.floor(targetInputTokens * 0.9));
+  const targetAim =
+    targetInputTokens === null
+      ? null
+      : Math.max(1, Math.floor(targetInputTokens * 0.95));
+  const anchorAim =
+    declaredTokens !== undefined &&
+    declaredTokens >= 256000 &&
+    targetInputTokens !== null
+      ? Math.min(256000, Math.floor(targetInputTokens / 4))
+      : null;
+  const maximum =
+    input.contextSearch?.maximumCharacters ??
+    DEFAULT_CONTEXT_MAXIMUM_CHARACTERS;
   const precision = input.contextSearch?.precisionCharacters ?? 4096;
   const maximumRequests =
     input.contextSearch?.maximumRequests ??
-    (targetInputTokens === null ? 24 : 5);
+    (targetInputTokens === null ? 24 : 8);
   const maxCalibrationCharacters = 32768;
   const calibrationSize =
     targetInputTokens === null
@@ -129,12 +210,15 @@ export async function probeContextBoundary(
   let smallestRejectedCharacters: number | null = null;
   let ambiguousFailure: { size: number; response: Completion } | undefined;
   let gatewayCeiling: number | undefined;
+  let anchorSize: number | undefined;
+  let largeRequestStreaming = true;
   let firstRecallFailureCharacters: number | null = null;
   let recallIncomplete = false;
   let recallChecked = false;
   let stopReason = 'request_limit';
   let lastResponse: Completion | undefined;
   const trials: Array<Record<string, unknown>> = [];
+  const calibrationPoints: CalibrationPoint[] = [];
   const accept = (
     length: number,
     inputTokens: number | null,
@@ -162,11 +246,15 @@ export async function probeContextBoundary(
   };
   while (trials.length < maximumRequests) {
     const { facts, prompt } = challenge(size);
-    // The generated prompt is ASCII. Allow for message framing by the endpoint.
-    const maximumPlausibleTokens = prompt.length + 256;
+    // Relays can add a server-side prefix and include cached input in usage.
+    const maximumPlausibleTokens = Math.max(
+      prompt.length + 65536,
+      Math.ceil(prompt.length * 1.25)
+    );
     const recordAttempt = async (phase: string) => {
       const response = await requestCompletion(input, fetch, {
         prompt,
+        stream: largeRequestStreaming && prompt.length >= 131072,
         generation: {
           ...input.generation,
           maxOutputTokens: reservedOutputTokens,
@@ -191,6 +279,13 @@ export async function probeContextBoundary(
         targetInputTokens !== null &&
         reported !== null &&
         reported > maximumPlausibleTokens;
+      if (
+        accepted &&
+        reported !== null &&
+        reported > 0 &&
+        !tokenUsageInconsistent
+      )
+        calibrationPoints.push({ characters: prompt.length, tokens: reported });
       trials.push({
         size: prompt.length,
         phase,
@@ -220,12 +315,19 @@ export async function probeContextBoundary(
       return { response, accepted, recalled, rejected, tokenUsageInconsistent };
     };
     const attempt = async (phase: string) => {
-      const observed = await recordAttempt(phase);
+      let observed = await recordAttempt(phase);
       if (
         connectionInterrupted(observed.response) &&
         trials.length < maximumRequests
       ) {
-        return recordAttempt(phase);
+        observed = await recordAttempt(phase);
+      }
+      if (
+        observed.response.outcome === 'unparseable' &&
+        observed.response.reason === 'expected_stream'
+      ) {
+        largeRequestStreaming = false;
+        if (trials.length < maximumRequests) return recordAttempt(phase);
       }
       return observed;
     };
@@ -233,9 +335,11 @@ export async function probeContextBoundary(
       targetInputTokens !== null
         ? trials.length === 0
           ? 'calibration'
-          : gatewayCeiling === undefined
-            ? 'target_verification'
-            : 'refinement'
+          : size === anchorSize
+            ? 'anchor'
+            : gatewayCeiling === undefined
+              ? 'target_verification'
+              : 'refinement'
         : smallestRejectedCharacters === null && !ambiguousFailure
           ? 'expansion'
           : 'refinement';
@@ -374,17 +478,23 @@ export async function probeContextBoundary(
       ambiguousFailure?.size ?? Number.POSITIVE_INFINITY,
       gatewayCeiling ?? Number.POSITIVE_INFINITY
     );
-    if (targetInputTokens !== null && minimumInputTokens !== null) {
-      const aim = (targetInputTokens + minimumInputTokens) / 2;
+    if (targetAim !== null && minimumInputTokens !== null) {
+      const aim =
+        phase === 'calibration' &&
+        anchorAim !== null &&
+        reported !== null &&
+        reported < anchorAim
+          ? anchorAim
+          : targetAim;
       const projected =
         gatewayCeiling !== undefined
           ? Math.floor((largestAcceptedCharacters + searchCeiling) / 2)
           : observed.accepted && reported !== null && reported > 0
-            ? Math.ceil((prompt.length * aim) / reported)
+            ? projectCharacters(calibrationPoints, aim)
             : observed.rejected &&
                 firstRejection &&
                 largestAcceptedCharacters > 0
-              ? Math.floor((prompt.length * minimumInputTokens) / aim)
+              ? Math.floor((prompt.length * minimumInputTokens) / targetAim)
               : Math.floor((largestAcceptedCharacters + searchCeiling) / 2);
       const upper = Math.min(maximum, searchCeiling - 1);
       const next = Math.max(256, Math.min(projected, upper));
@@ -392,6 +502,7 @@ export async function probeContextBoundary(
         stopReason = 'target_not_reached';
         break;
       }
+      if (aim === anchorAim) anchorSize = next;
       size = next;
       continue;
     }

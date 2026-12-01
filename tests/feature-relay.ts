@@ -26,6 +26,8 @@ export class FeatureRelay {
   contextLimit = Number.POSITIVE_INFINITY;
   contextTokenLimit = Number.POSITIVE_INFINITY;
   contextTokensPerCharacter: number | null = null;
+  contextPrefixTokens = 0;
+  contextRepliesInJson = false;
   contextRecallOutputTokens = 0;
   contextRecallOutputRequiredAbove = 0;
   longContextTokenDensity: {
@@ -118,8 +120,9 @@ export class FeatureRelay {
       typeof contextInput === 'string' &&
       contextInput.startsWith('FACT_')
         ? this.mode === 'context-inflated-once' && ++this.contextSamples === 1
-          ? 36621
-          : Math.ceil(
+          ? 500000
+          : this.contextPrefixTokens +
+            Math.ceil(
               contextInput.length *
                 (this.longContextTokenDensity &&
                 contextInput.length > this.longContextTokenDensity.above
@@ -663,7 +666,10 @@ export class FeatureRelay {
         ],
         usage,
       });
-    if (body.stream || this.mode === 'unexpected-stream') {
+    if (
+      (body.stream && !(facts.length && this.contextRepliesInJson)) ||
+      this.mode === 'unexpected-stream'
+    ) {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       const streamUsage =
         this.mode === 'usage-drift'

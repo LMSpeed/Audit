@@ -371,7 +371,7 @@ lmspeed-audit list [--format json]
 | `--thinking` | `false` | 在能力描述中声明支持扩展思考 |
 | `--context-tokens` | — | 官方上下文窗口（Token 正整数），启用定向验收 |
 | `--max-requests` | `200` | 目标、参照及裁判请求共享的总请求数上限 |
-| `--max-input-tokens` | `2000000` | 预估总输入 Token 上限（按 `ceil(body.length / 4)` 累计） |
+| `--max-input-tokens` | `4000000` | 预估总输入 Token 上限（按 `ceil(body.length / 4)` 累计） |
 | `--max-response-bytes` | `4000000` | 单次 HTTP 响应体最大缓存字节数 |
 | `--max-duration-ms` | `600000` | 整次扫描的最大执行时长（毫秒） |
 | `--pace-ms` | `0` | `latency_variance` 请求间隔等待时间（毫秒） |

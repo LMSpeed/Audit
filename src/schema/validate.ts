@@ -1,5 +1,7 @@
 import type { AuditInput } from './index.js';
 
+export const DEFAULT_CONTEXT_MAXIMUM_CHARACTERS = 5_242_880;
+
 const positive = (
   value: number | undefined,
   minimum: number,
@@ -65,7 +67,8 @@ export function validateDetectorConfiguration(input: AuditInput) {
       !positive(search.precisionCharacters, 256, 1000000) ||
       !positive(search.maximumRequests, 1, 32) ||
       (search.initialCharacters !== undefined &&
-        search.initialCharacters > (search.maximumCharacters ?? 4194304))
+        search.initialCharacters >
+          (search.maximumCharacters ?? DEFAULT_CONTEXT_MAXIMUM_CHARACTERS))
     )
       throw new Error('Invalid context search configuration');
   }

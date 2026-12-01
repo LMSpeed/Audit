@@ -1,8 +1,41 @@
 import { type AddressInfo, createServer, type Socket } from 'node:net';
 import { expect, it } from 'vitest';
 import { runLmspeedAudit } from '../src/compat/lmspeed.js';
-import { isPublicAddress } from '../src/protocols/transport.js';
+import {
+  createAuditTransport,
+  isPublicAddress,
+} from '../src/protocols/transport.js';
 import { FeatureRelay } from './feature-relay.js';
+
+it('user can send up to four million estimated input tokens with the default audit budget', async () => {
+  // Given a real HTTP transport with its default limits and four one-million-token request bodies.
+  const relay = new FeatureRelay();
+  const baseUrl = await relay.start();
+  const transport = createAuditTransport({ networkPolicy: 'local' });
+  const url = `${baseUrl}/models`;
+  const body = JSON.stringify({ input: 'x'.repeat(4000000 - 12) });
+  try {
+    // When the audit transport sends all four requests and then tries another nonempty request.
+    const responses = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        transport.fetch(url, { method: 'POST', body })
+      )
+    );
+    const extra = transport.fetch(url, { method: 'POST', body: '{}' });
+    // Then all four requests reach the endpoint and the fifth exceeds the input budget.
+    expect(responses.map(({ status }) => status)).toEqual([200, 200, 200, 200]);
+    await expect(extra).rejects.toThrow(
+      'Audit request or input token budget exceeded'
+    );
+    expect(transport.usage).toEqual({
+      requests: 4,
+      inputTokensEstimated: 4000000,
+    });
+  } finally {
+    transport.close();
+    await relay.close();
+  }
+});
 
 it('user can query the public registry without allowing special-purpose addresses', () => {
   // Given public IANA registry addresses sharing the first two octets with special-purpose networks.

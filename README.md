@@ -371,7 +371,7 @@ lmspeed-audit list [--format json]
 | `--thinking` | `false` | Declares extended thinking support in input capabilities |
 | `--context-tokens` | — | Publisher context window in tokens. Enables targeted verification |
 | `--max-requests` | `200` | Maximum HTTP requests shared across target, reference, and judge calls |
-| `--max-input-tokens` | `2000000` | Maximum estimated input token budget (`ceil(body.length / 4)`) |
+| `--max-input-tokens` | `4000000` | Maximum estimated input token budget (`ceil(body.length / 4)`) |
 | `--max-response-bytes` | `4000000` | Maximum bytes buffered per HTTP response |
 | `--max-duration-ms` | `600000` | Total wall-clock timeout in milliseconds |
 | `--pace-ms` | `0` | Inter-request delay in milliseconds (`latency_variance`) |
