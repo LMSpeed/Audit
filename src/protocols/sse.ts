@@ -1,5 +1,6 @@
 import type { RelayAuditSeverity } from '../compat/types.js';
 import { object, type ResolvedProtocol } from './completion.js';
+import { modelLooksCompatible } from './model-family.js';
 
 export function parseSseData(text: string) {
   const messages: string[] = [];
@@ -57,7 +58,17 @@ export function analyzeRelayAuditSseText(input: {
   let started = protocol === 'openai';
   let substantial = false;
   let lastOutput: number | undefined;
-  let firstInput: number | undefined;
+  let lastInput: number | undefined;
+  const inputFields =
+    protocol === 'openai'
+      ? ['prompt_tokens']
+      : protocol === 'anthropic'
+        ? [
+            'input_tokens',
+            'cache_read_input_tokens',
+            'cache_creation_input_tokens',
+          ]
+        : ['input_tokens'];
   const issue = (description: string) => analysis.findings.push(description);
   for (const data of parseSseData(input.text)) {
     if (data === '[DONE]') {
@@ -96,7 +107,10 @@ export function analyzeRelayAuditSseText(input: {
     const model = envelope.model;
     if (typeof model === 'string') {
       analysis.streamModel ??= model;
-      if (model !== input.expectedModelId) {
+      if (
+        !modelLooksCompatible(model, input.expectedModelId) ||
+        !modelLooksCompatible(model, analysis.streamModel)
+      ) {
         analysis.modelCompatible = false;
         issue(
           'Returned model identifier differs from the requested identifier'
@@ -118,19 +132,34 @@ export function analyzeRelayAuditSseText(input: {
       ended = true;
     }
     const usage = { ...object(envelope.usage), ...object(event.usage) };
-    const inputCount =
-      protocol === 'openai' ? usage.prompt_tokens : usage.input_tokens;
     const outputCount =
       protocol === 'openai' ? usage.completion_tokens : usage.output_tokens;
-    if (typeof inputCount === 'number') {
-      analysis.usageConsistent ??= true;
-      firstInput ??= inputCount;
+    if (inputFields.some((field) => usage[field] != null)) {
+      const counts = inputFields.map((field) =>
+        usage[field] == null ? 0 : usage[field]
+      );
       if (
-        !Number.isSafeInteger(inputCount) ||
-        inputCount < 0 ||
-        firstInput !== inputCount
-      )
+        !counts.every(
+          (value): value is number =>
+            typeof value === 'number' &&
+            Number.isSafeInteger(value) &&
+            value >= 0
+        )
+      ) {
         analysis.usageConsistent = false;
+      } else {
+        const [ordinary = 0, cacheRead = 0, cacheCreation = 0] = counts;
+        const inputCount = ordinary + cacheRead + cacheCreation;
+        const hasCache = cacheRead > 0 || cacheCreation > 0;
+        analysis.usageConsistent ??= true;
+        if (
+          !Number.isSafeInteger(inputCount) ||
+          (lastInput !== undefined &&
+            (inputCount < lastInput || (!hasCache && inputCount !== lastInput)))
+        )
+          analysis.usageConsistent = false;
+        lastInput = inputCount;
+      }
     }
     if (typeof outputCount === 'number') {
       analysis.usageMonotonic ??= true;

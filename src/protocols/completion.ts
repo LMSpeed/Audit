@@ -507,11 +507,14 @@ export async function requestCompletion(
     const raw = await response.text();
     if (!response.ok) {
       const error = object(object(parse(raw)).error);
+      const message = String(error.message ?? '');
       const unsupported =
-        [400, 404, 422].includes(response.status) &&
-        /unsupported|not support|unknown parameter|unrecognized|unknown endpoint/i.test(
-          String(error.message ?? '')
-        );
+        ([400, 404, 422].includes(response.status) &&
+          /unsupported|not support|unknown parameter|unrecognized|unknown endpoint/i.test(
+            message
+          )) ||
+        ([400, 422].includes(response.status) &&
+          /thinking.*tool_choice|tool_choice.*thinking/i.test(message));
       return fail(
         unsupported ? 'unsupported' : 'http_error',
         response.status,

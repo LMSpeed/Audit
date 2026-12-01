@@ -441,7 +441,8 @@ export async function probeContextBoundary(
         id,
         'context_recall_missing',
         'Repeated marker loss was observed separately from input admission; it does not establish a context capacity ceiling or its cause.',
-        'weak'
+        'weak',
+        'critical'
       )
     );
   if (
@@ -453,7 +454,9 @@ export async function probeContextBoundary(
       finding(
         id,
         'context_window_below_published',
-        'Repeated context-limit rejections were observed during published-window testing, and the published target was not verified.'
+        'Repeated context-limit rejections were observed during published-window testing, and the published target was not verified.',
+        'moderate',
+        'critical'
       )
     );
   const execution =

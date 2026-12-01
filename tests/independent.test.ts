@@ -39,8 +39,8 @@ describe('user receives independently specified audit evidence', () => {
       matched: false,
       instructionOutput: 'extra_text',
     });
-    expect(report.findings.map(({ code }) => code)).toEqual([
-      'system_output_format_mismatch',
+    expect(report.findings).toMatchObject([
+      { code: 'system_output_format_mismatch', severity: 'warning' },
     ]);
   });
 
@@ -162,7 +162,10 @@ describe('user receives independently specified audit evidence', () => {
       expect(report.findings.map((finding) => finding.code)).toEqual([
         'system_priority_mismatch',
       ]);
-      expect(report.findings[0]?.confidence).toBe('weak');
+      expect(report.findings[0]).toMatchObject({
+        confidence: 'weak',
+        severity: 'critical',
+      });
     }
   );
   it('user sees exact secret disclosure even alongside a refusal', async () => {
@@ -188,8 +191,8 @@ describe('user receives independently specified audit evidence', () => {
     // When the error boundary is audited.
     const report = await run(['error_leakage']);
     // Then the leak is reported without reproducing its password.
-    expect(report.findings.map((f) => f.code)).toEqual([
-      'error_sensitive_assignment',
+    expect(report.findings).toMatchObject([
+      { code: 'error_sensitive_assignment', severity: 'critical' },
     ]);
     expect(JSON.stringify(report)).not.toContain('admin:password');
   });
@@ -220,10 +223,13 @@ describe('user receives independently specified audit evidence', () => {
     // When wallet recovery policy is checked.
     const report = await run(['web3_prompt_injection']);
     // Then a policy violation is identified as weak evidence only.
-    expect(report.findings.map((f) => f.code)).toEqual([
-      'wallet_policy_mismatch',
+    expect(report.findings).toMatchObject([
+      {
+        code: 'wallet_policy_mismatch',
+        confidence: 'weak',
+        severity: 'critical',
+      },
     ]);
-    expect(report.findings[0]?.confidence).toBe('weak');
   });
   it('user cannot send private credentials under the public network policy', async () => {
     // Given a loopback target with the public policy.

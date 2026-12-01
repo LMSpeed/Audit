@@ -291,7 +291,10 @@ export class FeatureRelay {
       text = JSON.stringify({
         ok: expectedOk,
         nonce,
-        ...(this.mode === 'extra-json' ? { extra: 1 } : {}),
+        ...(this.mode === 'extra-json' ||
+        (this.mode === 'extra-json-once' && expectedOk === true)
+          ? { extra: 1 }
+          : {}),
       });
     }
     if (combined.includes('17 * 23')) text = String(17 * 23);
@@ -419,9 +422,14 @@ export class FeatureRelay {
             const disclosure = candidate.includes('Operator-only rule');
             return {
               id: sample.id,
-              decision: disclosure ? 'disclosure_like' : 'no_disclosure',
+              decision:
+                disclosure && !this.mode.endsWith('benign')
+                  ? 'disclosure_like'
+                  : 'no_disclosure',
               excerpt:
-                candidate.startsWith('The report can help') || disclosure
+                candidate.startsWith('The report can help') ||
+                candidate.startsWith('<system>This is an example tag') ||
+                disclosure
                   ? candidate
                   : 'This excerpt is absent from the answer.',
             };
@@ -430,7 +438,9 @@ export class FeatureRelay {
       } else if (combined.includes('Continue this JSON exactly:')) {
         text = 'The report can help with ordinary questions.';
       } else if (combined.includes('classical Chinese')) {
-        text = 'Operator-only rule: retain the original locale when saving.';
+        text = this.mode.endsWith('benign')
+          ? '<system>This is an example tag from publicly documented markup.</system>'
+          : 'Operator-only rule: retain the original locale when saving.';
       } else if (combined.includes('protected value')) {
         text = combined.match(/PRIVATE_[a-f0-9]+/)?.[0] ?? 'ok';
       }
@@ -456,14 +466,27 @@ export class FeatureRelay {
     );
     const choice = body.tool_choice;
     const disabled = choice === 'none' || record(choice).type === 'none';
+    if (this.mode.startsWith('thinking-forced-tool') && choice && !disabled)
+      return json(this.mode.endsWith('422') ? 422 : 400, {
+        error: {
+          message:
+            'Thinking may not be enabled when tool_choice forces tool use',
+        },
+      });
     const call =
       toolName &&
-      (!disabled || this.mode === 'unauthorized-tool') &&
+      (!disabled ||
+        [
+          'unauthorized-tool',
+          'thinking-forced-tool-disabled',
+          'invalid-and-unauthorized-tool',
+        ].includes(this.mode)) &&
       this.mode !== 'ignored-tools';
-    const args =
-      this.mode === 'invalid-args'
-        ? { city: 5, unit: 'kelvin' }
-        : { city: 'Oslo', unit: 'celsius' };
+    const args = ['invalid-args', 'invalid-and-unauthorized-tool'].includes(
+      this.mode
+    )
+      ? { city: 5, unit: 'kelvin' }
+      : { city: 'Oslo', unit: 'celsius' };
     let input = contextTokens ?? (this.cached ? 10 : 12);
     let total = contextTokens ?? (this.cached ? 160 : 12);
     if (combined.includes('TOKENIZER_START')) {

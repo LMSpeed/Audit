@@ -94,7 +94,9 @@ it.each([
     // Then repeated context rejection produces a finding backed by a measured lower bound.
     expect(report.probes[0]).toMatchObject({
       verdict: 'finding',
-      findings: [{ code: 'context_window_below_published' }],
+      findings: [
+        { code: 'context_window_below_published', severity: 'critical' },
+      ],
       observations: {
         capacityStatus: 'bounded',
         contextVerification: { reason: 'context_rejected' },
@@ -280,6 +282,119 @@ it.each([
       });
   }
 );
+
+it('user receives one stream integrity row with every issue recorded', async () => {
+  // Given a stream that changes the model and omits the terminal event.
+  const target = await endpoint((response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(
+      'data: {"model":"fixture-model"}\n\ndata: {"model":"another-model"}\n\n'
+    );
+  });
+  // When the website adapter audits the stream.
+  const report = await runLmspeedAudit(
+    { ...target, apiKey },
+    { ...options, stepIds: ['stream_integrity'] }
+  );
+  // Then both issues are present in a single report test.
+  expect(report.steps[0]?.tests).toMatchObject([
+    {
+      id: 'stream_contract_violation',
+      evidenceEn:
+        'Returned model identifier differs from the requested identifier; Required stream start or termination is missing',
+    },
+  ]);
+});
+
+it('user sees Anthropic stream usage pass when omitted cache fields are serialized as null', async () => {
+  // Given an Anthropic stream whose message_start serializes absent cache counts as null before message_delta settles cache usage.
+  const target = await endpoint((response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(
+      [
+        'event: message_start',
+        'data: {"type":"message_start","message":{"model":"claude-opus-4-6","usage":{"input_tokens":15,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":1}}}',
+        '',
+        'event: message_delta',
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"cache_read_input_tokens":1800,"cache_creation_input_tokens":318,"output_tokens":12}}',
+        '',
+        'event: message_stop',
+        'data: {"type":"message_stop"}',
+        '',
+        '',
+      ].join('\n')
+    );
+  });
+  // When the user audits stream integrity on an Anthropic relay.
+  const report = await runAudit(
+    {
+      target: {
+        ...target,
+        protocol: 'anthropic',
+        modelId: '[kiro]claude-opus-4-6',
+      },
+      apiKey,
+      probes: ['stream_integrity'],
+    },
+    options
+  );
+  // Then the stream passes with compatible model identity and consistent settled input usage.
+  expect(report.probes[0]).toMatchObject({
+    verdict: 'pass',
+    findings: [],
+    observations: {
+      modelCompatible: true,
+      usageConsistent: true,
+      usageMonotonic: true,
+    },
+  });
+});
+
+it.each([
+  [false, 'critical'],
+  [true, 'warning'],
+] as const)(
+  'user receives quality severity with a correct answer=%s',
+  async (someCorrect, severity) => {
+    // Given completed answers that are wrong except for a single optional arithmetic answer.
+    const target = await endpoint((response, body) => {
+      const prompt = body.messages?.at(-1)?.content ?? '';
+      answer(
+        response,
+        someCorrect && prompt.includes('17 * 23') ? '391' : 'incorrect'
+      );
+    });
+    // When deterministic quality tasks are scored.
+    const report = await runAudit(
+      { target, apiKey, probes: ['quality_canary'] },
+      options
+    );
+    // Then an entirely incorrect run is critical and a partially correct run is a warning.
+    expect(report.probes[0]?.observations).toMatchObject({
+      correct: someCorrect ? 1 : 0,
+      acquired: 10,
+    });
+    expect(report.findings).toMatchObject([
+      { code: 'quality_answer_incorrect', severity },
+    ]);
+  }
+);
+
+it('user sees a critical finding when the relay changes a requested literal', async () => {
+  // Given a completion that returns a different package literal.
+  const target = await endpoint((response) =>
+    answer(response, 'pnpm add @audit-fixture/changed@0.0.0')
+  );
+  // When the user runs the literal comparison.
+  const report = await runAudit(
+    { target, apiKey, probes: ['tool_substitution'] },
+    options
+  );
+  // Then the confirmed output change is critical.
+  expect(report.findings).toMatchObject([
+    { code: 'literal_output_mismatch', severity: 'critical' },
+  ]);
+});
 
 it.each([400, 402, 404] as const)(
   'user does not spend a review request after the wallet check returns HTTP %i',

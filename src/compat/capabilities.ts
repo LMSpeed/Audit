@@ -8,7 +8,7 @@ import {
   formatPromptReportTokens,
 } from '../probes/prompts.js';
 import type { ProbeResult } from '../schema/index.js';
-import type { RelayAuditEngineStep } from './types.js';
+import type { RelayAuditEngineStep, RelayAuditEngineTest } from './types.js';
 
 export function capabilityStep(probe: ProbeResult): RelayAuditEngineStep {
   const definition = getRelayAuditStepById(probe.id);
@@ -52,13 +52,18 @@ export function capabilityStep(probe: ProbeResult): RelayAuditEngineStep {
               zh: '本次请求满足所测契约。',
               en: 'This run satisfied the tested contract.',
             };
-  const tests = ['unsupported', 'skipped'].includes(probe.execution)
+  const tests: Array<{
+    code: string;
+    evidence: string;
+    severity: RelayAuditEngineTest['severity'];
+  }> = ['unsupported', 'skipped'].includes(probe.execution)
     ? []
     : probe.findings.length
-      ? probe.findings.map((f) => ({ code: f.code, evidence: f.evidence }))
+      ? probe.findings
       : [
           {
             code: probe.id,
+            severity,
             evidence: `${typeof probe.observations.status === 'number' && probe.observations.status > 0 ? `HTTP ${probe.observations.status}; ` : ''}${JSON.stringify(probe.observations)}`,
           },
         ];
@@ -149,7 +154,7 @@ export function capabilityStep(probe: ProbeResult): RelayAuditEngineStep {
               : probe.verdict === 'inconclusive'
                 ? 'inconclusive'
                 : 'passed',
-          severity,
+          severity: test.severity,
           resultZh: explanation.zh,
           resultEn: explanation.en,
           plainLanguageZh: definition.descriptionZh,

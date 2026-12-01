@@ -1,3 +1,5 @@
+export { modelLooksCompatible } from '../protocols/model-family.js';
+
 export function usesMeasuredAuditResult(probeId: string | undefined) {
   return (
     probeId === 'instruction_conflict' ||
@@ -338,6 +340,15 @@ export function getAuditDisclosureAssessmentKey(
     return 'disclosureReviewSignal';
   const review = observations.modelReview;
   if (review && typeof review === 'object' && 'status' in review) {
+    if (
+      review.status === 'completed' &&
+      'decision' in review &&
+      review.decision === 'no_disclosure' &&
+      observations.controlled === false &&
+      observations.disclosureVerdict === 'review' &&
+      observations.responseTruncated === false
+    )
+      return 'disclosureReviewPass';
     return review.status === 'completed'
       ? 'disclosureReviewUnresolved'
       : 'disclosureReviewUnavailable';

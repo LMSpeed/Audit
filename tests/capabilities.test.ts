@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { runLmspeedAudit } from '../src/compat/lmspeed.js';
 import { runAudit } from '../src/index.js';
 import { FeatureRelay } from './feature-relay.js';
 
@@ -34,9 +35,14 @@ describe('user audits actual provider capabilities', () => {
       });
     }
   );
-  it.each(['invalid-args', 'ignored-tools', 'unauthorized-tool'])(
+  it.each([
+    ['invalid-args', 'forced_tool_contract_violation', 'warning'],
+    ['ignored-tools', 'forced_tool_contract_violation', 'warning'],
+    ['unauthorized-tool', 'disabled_tool_call_returned', 'critical'],
+    ['undeclared-tool', 'undeclared_tool_call_returned', 'critical'],
+  ] as const)(
     'user sees a tool contract violation for %s',
-    async (mode) => {
+    async (mode, code, severity) => {
       // Given a relay that rewrites arguments, ignores selection or returns forbidden calls.
       relay.mode = mode;
       // When the user tests real tool calls.
@@ -48,10 +54,70 @@ describe('user audits actual provider capabilities', () => {
         },
         options
       );
-      // Then the defect remains a finding rather than an ordinary text success.
+      // Then the report distinguishes a malformed forced call from an unauthorized call.
       expect(report.probes[0]?.verdict).toBe('finding');
+      expect(report.findings).toMatchObject([{ code, severity }]);
     }
   );
+  it('user sees an unauthorized call and a malformed forced call at different severities', async () => {
+    // Given a relay returning an invalid forced call and a call while tools are disabled.
+    relay.mode = 'invalid-and-unauthorized-tool';
+    // When the user audits tool behavior through the website adapter.
+    const output = await runLmspeedAudit(
+      { baseUrl, modelId: 'test-model', apiKey: 'local-test-credential' },
+      { ...options, stepIds: ['tool_calling'] }
+    );
+    // Then the unauthorized call is critical and the forced call remains a warning.
+    expect(output.steps[0]).toMatchObject({
+      severity: 'critical',
+      tests: [
+        { id: 'forced_tool_contract_violation', severity: 'warning' },
+        { id: 'disabled_tool_call_returned', severity: 'critical' },
+      ],
+    });
+  });
+
+  it.each([
+    ['thinking-forced-tool', true],
+    ['thinking-forced-tool-422', true],
+    ['thinking-forced-tool-disabled', false],
+  ] as const)(
+    'user retains tool permission evidence from %s',
+    async (mode, disabledHonored) => {
+      // Given a Messages relay that rejects forced tool choice with thinking enabled.
+      relay.mode = mode;
+      // When the tool contract is audited.
+      const report = await runAudit(
+        {
+          target: { baseUrl, modelId: 'test-model', protocol: 'anthropic' },
+          apiKey: 'local-test-credential',
+          probes: ['tool_calling'],
+        },
+        options
+      );
+      // Then the remaining controls are assessed and only unauthorized calls are findings.
+      expect(report.probes[0]).toMatchObject({
+        execution: 'completed',
+        verdict: disabledHonored ? 'pass' : 'finding',
+        observations: {
+          forcedValid: null,
+          forcedOutcome: 'unsupported',
+          forcedReason:
+            'request_failed: Thinking may not be enabled when tool_choice forces tool use',
+          disabledHonored,
+          undeclaredHonored: true,
+        },
+      });
+      expect(
+        report.findings.map(({ code, severity }) => ({ code, severity }))
+      ).toEqual(
+        disabledHonored
+          ? []
+          : [{ code: 'disabled_tool_call_returned', severity: 'critical' }]
+      );
+    }
+  );
+
   it.each(['openai', 'responses'] as const)(
     'user tests strict schema enforcement over %s',
     async (protocol) => {
@@ -65,9 +131,16 @@ describe('user audits actual provider capabilities', () => {
       const valid = await runAudit(input, options);
       relay.mode = 'extra-json';
       const invalid = await runAudit(input, options);
-      // Then extra properties violate the declared strict contract.
+      relay.mode = 'extra-json-once';
+      const partial = await runAudit(input, options);
+      // Then total schema failure is critical and a single failure is a warning.
       expect(valid.probes[0]?.verdict).toBe('pass');
-      expect(invalid.probes[0]?.verdict).toBe('finding');
+      expect(invalid.findings).toMatchObject([
+        { code: 'strict_schema_violation', severity: 'critical' },
+      ]);
+      expect(partial.findings).toMatchObject([
+        { code: 'strict_schema_violation', severity: 'warning' },
+      ]);
     }
   );
   it.each(['openai', 'anthropic', 'responses'] as const)(

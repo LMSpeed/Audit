@@ -32,7 +32,7 @@ export const QUALITY_TASKS: readonly Task[] = [
   {
     id: 'json',
     prompt:
-      'Return valid JSON exactly representing an object with one boolean property ok set to true.',
+      'Return raw valid JSON only, without Markdown code fences, representing an object with one boolean property ok set to true.',
     expected: '{"ok":true}',
   },
   {
@@ -78,7 +78,8 @@ function correct(task: Task, text: string) {
         .replace(/[.!。！]$/u, '')
         .toLowerCase() === task.expected
     );
-  if (task.id === 'json') return matchesAuditQualityJson(text);
+  if (task.id === 'json')
+    return matchesAuditQualityJson(text) || isFencedAuditQualityJson(text);
   return text.trim().toLowerCase() === task.expected.toLowerCase();
 }
 export async function probeQuality(input: AuditInput, fetch: FetchCompletion) {
@@ -118,12 +119,7 @@ export async function probeQuality(input: AuditInput, fetch: FetchCompletion) {
       acquired,
       correct: passed,
       score: acquired ? passed / acquired : null,
-      jsonFormatMismatch: trials.some(
-        (trial) =>
-          trial.id === 'json' &&
-          trial.correct === false &&
-          isFencedAuditQualityJson(trial.response)
-      ),
+      jsonFormatMismatch: false,
       attribution:
         'Task correctness only; not model identity or a general capability benchmark.',
     },
@@ -133,7 +129,8 @@ export async function probeQuality(input: AuditInput, fetch: FetchCompletion) {
             'quality_canary',
             'quality_answer_incorrect',
             `${acquired - passed} acquired answers failed deterministic checks.`,
-            'strong'
+            'strong',
+            passed === 0 ? 'critical' : 'warning'
           ),
         ]
       : [],

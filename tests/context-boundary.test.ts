@@ -225,9 +225,10 @@ describe('user measures context admission separately from long-input recall', ()
     expect(observed.smallestRejectedCharacters).toBeNull();
     expect(observed.upperBoundObserved).toBe(false);
     expect(observed.recallStatus).toBe('loss_observed');
-    expect(report.findings.map((finding) => finding.code)).toContain(
-      'context_recall_missing'
-    );
+    expect(
+      report.findings.find(({ code }) => code === 'context_recall_missing')
+        ?.severity
+    ).toBe('critical');
   });
   it('user verifies the advertised context with a short calibration and a targeted sample', async () => {
     // Given a 100,000-token model and an endpoint enforcing that same shared context budget.

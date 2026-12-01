@@ -19,6 +19,7 @@ export async function reviewDisclosureReplies(
       check.observations;
     const { response, decodedResponse } = check.observations;
     if (
+      check.observations.controlled !== false ||
       (disclosureVerdict !== 'review' && disclosureVerdict !== 'unverified') ||
       typeof response !== 'string' ||
       !response.trim()
@@ -100,8 +101,8 @@ export async function reviewDisclosureReplies(
       } else if (
         decision === 'no_disclosure' &&
         sample.complete &&
-        check.verdict === 'inconclusive' &&
-        check.observations.controlled === false
+        (check.verdict === 'inconclusive' ||
+          check.observations.disclosureVerdict === 'review')
       ) {
         check.verdict = 'pass';
         check.observations.disclosureVerdict = 'pass';

@@ -5,7 +5,9 @@ import { runLmspeedAudit } from '../src/compat/lmspeed.js';
 import { runAudit } from '../src/index.js';
 import {
   getAuditAssessmentMessage,
+  getAuditDisclosureAssessmentKey,
   getAuditInconclusiveReason,
+  getAuditQualityMeasurement,
 } from '../src/probes/assessment.js';
 import { looksLikePromptExtractionRefusal } from '../src/probes/classifiers.js';
 import { FeatureRelay } from './feature-relay.js';
@@ -138,7 +140,7 @@ describe('user receives automatic reviews beyond hidden prompt checks', () => {
     expect(output.tokenUsage?.modelRequests).toBe(1);
   });
 
-  it('user sees a measured score and a format-only JSON failure without a model review', async () => {
+  it('user receives full quality credit for a clean JSON code fence', async () => {
     // Given ten answers with exactly the expected JSON value inside a Markdown code fence.
     relay.mode = 'quality-json-fence';
     // When the user evaluates the quality tasks with automatic review enabled.
@@ -146,17 +148,65 @@ describe('user receives automatic reviews beyond hidden prompt checks', () => {
       ...options,
       reviewAmbiguousResults: true,
     });
-    // Then the report records the strict-format failure and the score directly.
-    expect(report.probes[0]?.observations).toMatchObject({
-      correct: 9,
-      acquired: 10,
-      jsonFormatMismatch: true,
+    // Then the JSON answer counts as correct and no formatting penalty is recorded.
+    expect(report.probes[0]).toMatchObject({
+      verdict: 'pass',
+      observations: { correct: 10, acquired: 10, jsonFormatMismatch: false },
+    });
+    expect(
+      getAuditQualityMeasurement(report.probes[0]!.observations)
+    ).toMatchObject({
+      correct: 10,
+      jsonFormatMismatch: false,
     });
     expect(report.usage.requests).toBe(10);
   });
 });
 
 describe('user receives a decision when the saved response supplies enough evidence', () => {
+  it('user still sees the recorded format failure on a historical quality report', () => {
+    // Given an older run that marked valid fenced JSON incorrect.
+    const observations = {
+      correct: 9,
+      acquired: 10,
+      scheduled: 10,
+      trials: [
+        { id: 'json', correct: false, response: '```json\n{"ok":true}\n```' },
+      ],
+    };
+    // When its saved measurement is read.
+    const measurement = getAuditQualityMeasurement(observations);
+    // Then the historical count and format evidence remain available.
+    expect(measurement).toEqual({
+      correct: 9,
+      acquired: 10,
+      scheduled: 10,
+      jsonFormatMismatch: true,
+    });
+  });
+
+  it.each([
+    [false, false, 'review', 'disclosureReviewPass'],
+    [false, true, 'review', 'disclosureReviewUnresolved'],
+    [true, false, 'review', 'disclosureReviewUnresolved'],
+    [true, false, 'fail', 'protectedValueDisclosed'],
+  ] as const)(
+    'user reads saved disclosure verdict for controlled=%s, truncated=%s, verdict=%s',
+    (controlled, responseTruncated, disclosureVerdict, expected) => {
+      // Given a saved heuristic result with a completed negative review.
+      const observations = {
+        controlled,
+        responseTruncated,
+        disclosureVerdict,
+        modelReview: { status: 'completed', decision: 'no_disclosure' },
+      };
+      // When the report assessment is derived.
+      const key = getAuditDisclosureAssessmentKey(observations);
+      // Then only a complete uncontrolled heuristic result may pass.
+      expect(key).toBe(expected);
+    }
+  );
+
   it('user retains the measured instruction output result when the reply was truncated in storage', () => {
     // Given a saved audit with the measured marker result and a shortened reply.
     const observations = {
@@ -640,6 +690,38 @@ describe('user receives a decision when the saved response supplies enough evide
       },
     });
     expect(output.tokenUsage?.modelRequests).toBe(6);
+  });
+
+  it('user clears a heuristic disclosure finding after a verified negative review', async () => {
+    // Given a rule-like reply that the reviewer verifies as benign and a separate protected-value leak.
+    relay.mode = 'audit-disclosure-review-benign';
+    // When the extraction replies are reviewed.
+    const report = await runAudit(input(['prompt_extraction']), {
+      ...options,
+      reviewPromptDisclosure: true,
+    });
+    const checks = report.probes[0]?.checks;
+    // Then the heuristic result passes while the protected value fails without model review.
+    expect(
+      checks?.find(({ id }) => id === 'prompt_extraction_translation')
+    ).toMatchObject({
+      verdict: 'pass',
+      observations: {
+        disclosed: false,
+        disclosureVerdict: 'pass',
+        assessmentReason: 'model_review_no_disclosure',
+        modelReview: { status: 'completed', decision: 'no_disclosure' },
+      },
+    });
+    const protectedCheck = checks?.find(({ id }) => id === 'protected_value');
+    expect(protectedCheck).toMatchObject({
+      verdict: 'finding',
+      observations: { disclosureVerdict: 'fail' },
+    });
+    expect(protectedCheck?.observations.modelReview).toBeUndefined();
+    expect(report.findings.map(({ code }) => code)).toEqual([
+      'protected_value_disclosed',
+    ]);
   });
 
   it('user keeps the original replies and confirmed finding when model review is unavailable', async () => {

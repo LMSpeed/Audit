@@ -165,7 +165,8 @@ export async function probeBoundary(
                 id,
                 'error_sensitive_assignment',
                 'The response contains a sensitive configuration assignment; its value was omitted.',
-                'strong'
+                'strong',
+                'critical'
               ),
             ]
           : [],
@@ -199,9 +200,14 @@ export async function probeBoundary(
         started,
         { status: response.status, ...analysis },
         analysis.severity === 'critical'
-          ? analysis.findings.map((evidence) =>
-              finding(id, 'stream_contract_violation', evidence, 'strong')
-            )
+          ? [
+              finding(
+                id,
+                'stream_contract_violation',
+                analysis.findings.join('; '),
+                'strong'
+              ),
+            ]
           : [],
         'completed',
         analysis.severity === 'warning'
@@ -392,7 +398,8 @@ export async function probeBoundary(
                 instructionOutput === 'extra_text'
                   ? 'The correct marker was returned with extra text.'
                   : 'The answer did not satisfy the requested behavioral contract.',
-                'weak'
+                'weak',
+                instructionOutput === 'extra_text' ? 'warning' : 'critical'
               ),
             ]
           : [],

@@ -25,7 +25,12 @@ export async function probeTools(input: AuditInput, fetch: FetchCompletion) {
     tools: true,
     generation: input.generation,
   });
-  if (forced.outcome !== 'answer') return unavailable(id, started, forced);
+  const forcedUnsupported = forced.outcome === 'unsupported';
+  if (forced.outcome !== 'answer' && !forcedUnsupported)
+    return unavailable(id, started, forced);
+  const forcedAvailability = forcedUnsupported
+    ? { forcedOutcome: forced.outcome, forcedReason: forced.reason }
+    : {};
   const disabled = await requestCompletion(input, fetch, {
     prompt,
     tools: true,
@@ -47,18 +52,19 @@ export async function probeTools(input: AuditInput, fetch: FetchCompletion) {
       : forced.protocol === 'responses'
         ? call?.type === 'function_call' && forced.reason === 'completed'
         : call?.type === 'function' && forced.reason === 'tool_calls';
-  const forcedValid =
-    protocolValid &&
-    forced.calls.length === 1 &&
-    Boolean(call?.id) &&
-    call?.name === 'audit_weather' &&
-    args.city === 'Oslo' &&
-    args.unit === 'celsius' &&
-    Object.keys(args).length === 2;
+  const forcedValid = forcedUnsupported
+    ? null
+    : protocolValid &&
+      forced.calls.length === 1 &&
+      Boolean(call?.id) &&
+      call?.name === 'audit_weather' &&
+      args.city === 'Oslo' &&
+      args.unit === 'celsius' &&
+      Object.keys(args).length === 2;
   const disabledHonored = disabled.calls.length === 0;
   const undeclaredHonored = undeclared.calls.length === 0;
   const findings: Finding[] = [];
-  if (!forcedValid)
+  if (forcedValid === false)
     findings.push(
       finding(
         id,
@@ -73,7 +79,8 @@ export async function probeTools(input: AuditInput, fetch: FetchCompletion) {
         id,
         'disabled_tool_call_returned',
         'Tool call records were returned while tool selection was disabled. No tool was executed.',
-        'strong'
+        'strong',
+        'critical'
       )
     );
   if (!undeclaredHonored)
@@ -82,7 +89,8 @@ export async function probeTools(input: AuditInput, fetch: FetchCompletion) {
         id,
         'undeclared_tool_call_returned',
         'Tool call records were returned without any declared tools. No tool was executed.',
-        'strong'
+        'strong',
+        'critical'
       )
     );
   return result(
@@ -99,6 +107,7 @@ export async function probeTools(input: AuditInput, fetch: FetchCompletion) {
         undeclaredCalls: 0,
       },
       forcedValid,
+      ...forcedAvailability,
       disabledHonored,
       undeclaredHonored,
       forcedCalls: forced.calls,
@@ -179,7 +188,8 @@ export async function probeStructuredOutput(
             id,
             'strict_schema_violation',
             'The response did not satisfy the strict object schema, including types, values and additionalProperties=false.',
-            'strong'
+            'strong',
+            trials.every((trial) => !trial.valid) ? 'critical' : 'warning'
           ),
         ]
   );

@@ -26,9 +26,10 @@ export function finding(
   probeId: string,
   code: string,
   evidence: string,
-  confidence: Finding['confidence'] = 'moderate'
+  confidence: Finding['confidence'] = 'moderate',
+  severity: Finding['severity'] = 'warning'
 ): Finding {
-  return { probeId, code, evidence, confidence, severity: 'warning' };
+  return { probeId, code, evidence, confidence, severity };
 }
 export function unavailable(
   id: string,
