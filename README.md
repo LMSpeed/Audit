@@ -196,6 +196,8 @@ Verdicts are computed by the library. Explicit extraction refusals recognize Eng
 
 ---
 
+Pass `{ proxyUrl: "socks5://microwarp:1080" }` as the second argument to `runAudit` or `runLmspeedAudit` to tunnel audit HTTP, TLS and WHOIS connections. Both `socks5:` and `socks5h:` require an explicit port and accept optional URL-encoded username and password. System DNS resolves targets before the audit connects to a validated IP through the proxy. With a proxy configured, a proxy failure fails the affected request.
+
 ## Preview
 
 ![lmspeed-audit CLI and Schema v1 preview](./assets/readme-preview.png)

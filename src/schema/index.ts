@@ -155,6 +155,7 @@ export type AuditOptions = {
   reviewPromptDisclosure?: boolean;
   reviewAmbiguousResults?: boolean;
   onEvent?: (event: AuditEvent) => void | Promise<void>;
+  proxyUrl?: string;
   networkPolicy?: 'public' | 'local';
   probeConcurrency?: number;
   limits?: {

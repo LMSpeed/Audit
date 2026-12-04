@@ -2,6 +2,7 @@ import { lookup, Resolver } from 'node:dns/promises';
 import { createConnection, isIP } from 'node:net';
 import { connect } from 'node:tls';
 import type { FetchCompletion } from '../protocols/completion.js';
+import { connectSocks5, parseSocks5Proxy } from '../protocols/socks5.js';
 import { validateTarget } from '../protocols/transport.js';
 import type { AuditInput, AuditOptions, ProbeResult } from '../schema/index.js';
 import { result } from './results.js';
@@ -62,19 +63,33 @@ async function dnsRecords(
 async function tlsCertificate(
   url: URL,
   signal: AbortSignal,
-  policy: AuditOptions['networkPolicy'],
+  options: AuditOptions,
   reserve: () => void
 ) {
-  const { address } = await bounded(signal, () =>
-    validateTarget(url.href, policy)
+  const { address } = await validateTarget(
+    url.href,
+    options.networkPolicy,
+    signal
   );
   reserve();
+  const port = Number(url.port || 443);
+  const tunnel =
+    options.proxyUrl === undefined
+      ? undefined
+      : await connectSocks5(parseSocks5Proxy(options.proxyUrl), address, port, {
+          signal,
+        });
+  if (signal.aborted) {
+    tunnel?.destroy();
+    signal.throwIfAborted();
+  }
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     const hostname = url.hostname.replace(/^\[|\]$/g, '');
     // Inspect untrusted certificates without sending HTTP credentials or treating them as valid.
     const socket = connect({
-      host: address,
-      port: Number(url.port || 443),
+      ...(tunnel
+        ? { socket: tunnel, host: hostname }
+        : { host: address, port }),
       servername: isIP(hostname) ? undefined : hostname,
       rejectUnauthorized: false,
     });
@@ -97,8 +112,13 @@ async function tlsCertificate(
       socket.destroy();
     });
     socket.once('error', reject);
-    socket.once('close', () => signal.removeEventListener('abort', abort));
-  });
+    socket.once('close', () => {
+      signal.removeEventListener('abort', abort);
+      reject(
+        new Error('TLS connection closed before the certificate was received')
+      );
+    });
+  }).finally(() => tunnel?.destroy());
 }
 
 async function queryWhois(
@@ -106,35 +126,53 @@ async function queryWhois(
   port: number,
   query: string,
   signal: AbortSignal,
-  policy: AuditOptions['networkPolicy'],
+  options: AuditOptions,
   reserve: () => void,
   maxBytes: number
 ) {
   if (!/^[a-z0-9.-]+$/i.test(host) || !/^[a-z0-9.-]+$/i.test(query))
     throw new Error('Invalid WHOIS host or query');
-  const { address } = await bounded(signal, () =>
-    validateTarget(`https://${host}`, policy)
+  const { address } = await validateTarget(
+    `https://${host}`,
+    options.networkPolicy,
+    signal
   );
   reserve();
+  const tunnel =
+    options.proxyUrl === undefined
+      ? undefined
+      : await connectSocks5(parseSocks5Proxy(options.proxyUrl), address, port, {
+          signal,
+        });
+  if (signal.aborted) {
+    tunnel?.destroy();
+    signal.throwIfAborted();
+  }
   return new Promise<string>((resolve, reject) => {
-    const socket = createConnection({ host: address, port });
+    const socket = tunnel ?? createConnection({ host: address, port });
     const abort = () => socket.destroy(new Error(message(signal.reason)));
     signal.addEventListener('abort', abort, { once: true });
-    let raw = '';
+    const chunks: Buffer[] = [];
     let bytes = 0;
-    socket.setEncoding('utf8');
-    socket.once('connect', () => socket.write(`${query}\r\n`));
-    socket.on('data', (chunk: string) => {
-      bytes += Buffer.byteLength(chunk);
+    socket.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
       if (bytes > maxBytes) {
-        socket.destroy(new Error('WHOIS response byte budget exceeded'));
+        reject(new Error('WHOIS response byte budget exceeded'));
+        socket.destroy();
         return;
       }
-      raw += chunk;
+      chunks.push(chunk);
     });
-    socket.once('end', () => resolve(raw));
+    socket.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     socket.once('error', reject);
-    socket.once('close', () => signal.removeEventListener('abort', abort));
+    socket.once('close', () => {
+      signal.removeEventListener('abort', abort);
+      reject(
+        new Error('WHOIS connection closed before the response was received')
+      );
+    });
+    socket.write(`${query}\r\n`);
+    socket.resume();
   });
 }
 
@@ -154,15 +192,7 @@ async function whoisRecord(
     throw new Error('Invalid WHOIS port');
   const maxBytes = Math.min(65536, options.limits?.maxResponseBytes ?? 65536);
   const query = (host: string, port: number, name: string) =>
-    queryWhois(
-      host,
-      port,
-      name,
-      signal,
-      options.networkPolicy,
-      reserve,
-      maxBytes
-    );
+    queryWhois(host, port, name, signal, options, reserve, maxBytes);
   let server = custom?.host ?? 'whois.iana.org';
   if (!custom) {
     const bootstrap = await query(server, 43, hostname.split('.').at(-1)!);
@@ -275,7 +305,7 @@ export async function probeInfrastructure(
       'tls_certificate',
       'TLS 证书检查',
       'TLS certificate check',
-      () => tlsCertificate(url, signal, options.networkPolicy, reserve)
+      () => tlsCertificate(url, signal, options, reserve)
     );
   else
     checks.push({

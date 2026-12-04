@@ -196,6 +196,8 @@ console.log(ENGINE_VERSION, report.assessment.verdict, report.coverage);
 
 ---
 
+调用 `runAudit` 或 `runLmspeedAudit` 时，在第二个参数传入 `{ proxyUrl: "socks5://microwarp:1080" }`，即可代理审计中的 HTTP、TLS 和 WHOIS 连接。`socks5:` 和 `socks5h:` 均要求显式端口，可选填经过 URL 编码的用户名和密码。审计先用系统 DNS 解析并校验目标，再通过代理连接已校验的 IP。启用代理后，代理故障会使对应请求失败。
+
 ## 效果预览
 
 ![lmspeed-audit CLI 与 Schema v1 报告预览](./assets/readme-preview.png)

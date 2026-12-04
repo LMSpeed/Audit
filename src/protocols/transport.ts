@@ -3,9 +3,10 @@ import { addAbortListener } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
-import { checkServerIdentity } from 'node:tls';
+import { checkServerIdentity, connect as connectTls } from 'node:tls';
 import type { AuditOptions } from '../schema/index.js';
 import type { FetchCompletion } from './completion.js';
+import { connectSocks5, parseSocks5Proxy } from './socks5.js';
 import { createTokenUsageCounter } from './token-usage.js';
 
 export function isPublicAddress(address: string) {
@@ -71,6 +72,10 @@ function resolveAddresses(hostname: string, signal?: AbortSignal) {
 }
 
 export function createAuditTransport(options: AuditOptions) {
+  const proxy =
+    options.proxyUrl === undefined
+      ? undefined
+      : parseSocks5Proxy(options.proxyUrl);
   const usage = { requests: 0, inputTokensEstimated: 0 };
   const tokens = createTokenUsageCounter();
   const maxRequests = options.limits?.maxRequests ?? 200;
@@ -136,8 +141,29 @@ export function createAuditTransport(options: AuditOptions) {
     usage.requests++;
     usage.inputTokensEstimated += estimated;
     const recordTokens = tokens.begin(url, init.method ?? 'GET');
+    const secure = url.protocol === 'https:';
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
+    const tlsOptions = {
+      servername: isIP(hostname) ? undefined : hostname,
+      checkServerIdentity: (
+        _host: string,
+        cert: Parameters<typeof checkServerIdentity>[1]
+      ) => checkServerIdentity(hostname, cert),
+    };
+    const tunnel = proxy
+      ? await connectSocks5(
+          proxy,
+          address,
+          Number(url.port || (secure ? 443 : 80)),
+          { signal: requestSignal }
+        ).catch((error: unknown) => {
+          requestSignal.throwIfAborted();
+          throw error;
+        })
+      : undefined;
     return new Promise<Response>((resolve, reject) => {
-      const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(
+      requestSignal.throwIfAborted();
+      const request = (secure ? httpsRequest : httpRequest)(
         {
           hostname: address,
           port: url.port || undefined,
@@ -147,9 +173,14 @@ export function createAuditTransport(options: AuditOptions) {
             ...Object.fromEntries(new Headers(init.headers).entries()),
             host: url.host,
           },
-          servername: url.hostname,
-          checkServerIdentity: (_host, cert) =>
-            checkServerIdentity(url.hostname, cert),
+          ...tlsOptions,
+          // Node bypasses the Agent when createConnection is supplied without an agent option.
+          ...(tunnel && {
+            createConnection: () =>
+              secure
+                ? connectTls({ socket: tunnel, host: hostname, ...tlsOptions })
+                : tunnel,
+          }),
           signal: requestSignal,
         },
         (response) => {
@@ -157,10 +188,10 @@ export function createAuditTransport(options: AuditOptions) {
             (response.statusCode ?? 0) >= 300 &&
             (response.statusCode ?? 0) < 400
           ) {
-            response.resume();
             reject(
               new Error('Audit redirects are disabled to protect credentials')
             );
+            request.destroy();
             return;
           }
           const chunks: Buffer[] = [];
@@ -168,7 +199,8 @@ export function createAuditTransport(options: AuditOptions) {
           response.on('data', (chunk: Buffer) => {
             bytes += chunk.length;
             if (bytes > maxResponseBytes) {
-              request.destroy(new Error('Audit response byte budget exceeded'));
+              reject(new Error('Audit response byte budget exceeded'));
+              request.destroy();
               return;
             }
             chunks.push(chunk);
@@ -201,12 +233,15 @@ export function createAuditTransport(options: AuditOptions) {
           });
         }
       );
+      if (tunnel && !secure) request.once('socket', () => tunnel.resume());
       request.on('error', reject);
       request.end(body || undefined);
-    }).catch((error: unknown) => {
-      requestSignal.throwIfAborted();
-      throw error;
-    });
+    })
+      .catch((error: unknown) => {
+        requestSignal.throwIfAborted();
+        throw error;
+      })
+      .finally(() => tunnel?.destroy());
   };
   return {
     usage,
